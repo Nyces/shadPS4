@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <mutex>
 #include <unordered_map>
 #include <pugixml.hpp>
 
@@ -224,9 +225,15 @@ s32 PS4_SYSV_ABI sceNpTrophyCreateContext(OrbisNpTrophyContext* context,
     if (it != trophyMap.end()) {
         np_comm_id = it->second;
     } else {
-        LOG_ERROR(Lib_NpTrophy, "No npCommId found for trophy index/service_label: {}",
-                  service_label);
-        return ORBIS_NP_TROPHY_ERROR_UNKNOWN;
+        // npbind.dat may be missing or incomplete, which leaves the trophy map empty. Returning
+        // an error here makes the game retry the registration forever and it never gets past the
+        // loading screen, so fall through and stub success instead.
+        static std::once_flag np_comm_id_missing;
+        std::call_once(np_comm_id_missing, [&] {
+            LOG_ERROR(Lib_NpTrophy,
+                      "No npCommId found for trophy index/service_label: {}; stubbing registration",
+                      service_label);
+        });
     }
     const auto trophy_base =
         Common::FS::GetUserPath(Common::FS::PathType::UserDir) / "trophy" / np_comm_id;
