@@ -81,6 +81,13 @@ void TextureCache::DownloadImageMemory(ImageId image_id, bool sync) {
     if (False(image.flags & ImageFlagBits::GpuModified)) {
         return;
     }
+    if (image.info.props.is_scaled) {
+        // The host image holds the enlarged render while the guest store keeps the small layout.
+        // Writing the larger image back would spill over the surfaces that live right after this
+        // one in guest memory, which corrupted textures, vertex data and everything else stored
+        // nearby.
+        return;
+    }
     const u32 download_size = image.info.pitch * image.info.size.height * image.info.size.depth *
                               image.info.resources.layers * (image.info.num_bits / 8);
     ASSERT(download_size <= image.info.guest_size);
@@ -132,7 +139,23 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
     std::scoped_lock lock{mutex};
     const auto pages_start = PageManager::GetPageAddr(addr);
     const auto pages_end = PageManager::GetNextPageAddr(addr + size - 1);
+    // An enlarged image only exists on the host: its guest store still holds the small layout. Once
+    // the guest writes that block it has been handed to someone else, so the enlarged image and its
+    // record have to go. Otherwise a texture that reuses the block would be served the stale
+    // render.
+    ImageIds rewritten_scaled_images;
     ForEachImageInRegion(pages_start, pages_end - pages_start, [&](ImageId image_id, Image& image) {
+        if (image.info.props.is_scaled) {
+            if (image.usage.vo_surface) {
+                // The flip buffer is presented straight from its host image. Never drop it here,
+                // just release the page so the write can proceed.
+                image.flags |= ImageFlagBits::CpuDirty;
+                UntrackImage(image_id);
+            } else {
+                rewritten_scaled_images.push_back(image_id);
+            }
+            return;
+        }
         const auto image_begin = image.info.guest_address;
         const auto image_end = image.info.guest_address + image.info.guest_size;
         if (image.Overlaps(addr, size)) {
@@ -157,19 +180,33 @@ void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
             MarkAsMaybeDirty(image_id, image);
         }
     });
+    // Freeing has to wait until the page table iteration is done.
+    for (const ImageId image_id : rewritten_scaled_images) {
+        FreeImage(image_id);
+    }
 }
 
 void TextureCache::InvalidateMemoryFromGPU(VAddr address, size_t max_size) {
     std::scoped_lock lock{mutex};
+    ImageIds rewritten_scaled_images;
     ForEachImageInRegion(address, max_size, [&](ImageId image_id, Image& image) {
         // Only consider images that match base address.
         // TODO: Maybe also consider subresources
+        if (image.info.props.is_scaled) {
+            if (image.info.guest_address == address) {
+                rewritten_scaled_images.push_back(image_id);
+            }
+            return;
+        }
         if (image.info.guest_address != address) {
             return;
         }
         // Ensure image is reuploaded when accessed again.
         image.flags |= ImageFlagBits::GpuDirty;
     });
+    for (const ImageId image_id : rewritten_scaled_images) {
+        FreeImage(image_id);
+    }
 }
 
 void TextureCache::UnmapMemory(VAddr cpu_addr, size_t size) {
@@ -690,6 +727,7 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
             info.guest_address = desc.info.stencil_addr;
             info.guest_size = desc.info.stencil_size;
             info.size = desc.info.size;
+            info.props.is_scaled = desc.info.props.is_scaled;
             stencil_id = slot_images.Insert(instance, runtime, slot_image_views, info);
             RegisterImage(stencil_id);
         }
@@ -703,6 +741,13 @@ ImageView& TextureCache::FindDepthTarget(ImageId image_id, const ImageDesc& desc
 
 void TextureCache::RefreshImage(Image& image) {
     if (False(image.flags & ImageFlagBits::Dirty) || image.info.num_samples > 1) {
+        return;
+    }
+    if (image.info.props.is_scaled) {
+        // Scaled images are rendered by the GPU at the enlarged extent and their guest store is
+        // still laid out for the small one. Uploading it would replace the frame with stale,
+        // misaligned data, which showed up as black, missing or garbled textures.
+        image.flags &= ~(ImageFlagBits::MaybeCpuDirty | ImageFlagBits::CpuDirty);
         return;
     }
 
@@ -813,6 +858,14 @@ void TextureCache::RegisterImage(ImageId image_id) {
     image.lru_id = lru_cache.Insert(image_id, gc_tick);
     ForEachPage(image.info.guest_address, image.info.guest_size,
                 [this, image_id](u64 page) { page_table[page].push_back(image_id); });
+    if (image.info.props.is_scaled && image.info.pitch != 0) {
+        // Only now that the enlarged image really exists in the cache does it own a record in the
+        // scaled surface table. Recording the descriptor earlier also recorded targets that ended
+        // up resolving to an ordinary image, and those stale entries made unrelated textures adopt
+        // the enlarged layout and skip their upload later on.
+        RecordScaledRange(image.info.guest_address, image.info.size.width, image.info.size.height,
+                          image.info.pitch);
+    }
 }
 
 void TextureCache::UnregisterImage(ImageId image_id) {
@@ -1092,6 +1145,20 @@ void TextureCache::DeleteImage(ImageId image_id) {
         }
         slot_images.Erase(image_id);
     });
+    if (image.info.props.is_scaled) {
+        // An expanded image is registered before its predecessor is destroyed, and both share the
+        // base address. Only drop the record when no scaled image is left at that address.
+        bool replaced = false;
+        ForEachImageInRegion(image.info.guest_address, 1, [&](ImageId, Image& other) {
+            if (other.info.props.is_scaled &&
+                other.info.guest_address == image.info.guest_address) {
+                replaced = true;
+            }
+        });
+        if (!replaced) {
+            ForgetScaledRange(image.info.guest_address);
+        }
+    }
 }
 
 } // namespace VideoCore
