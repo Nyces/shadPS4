@@ -1136,6 +1136,46 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         }
     }
 
+    // TEMPORARY DIAGNOSTIC: the layer that stays at the game's window is drawn by the pair
+    // vs=0x1d6fa019/0xd57a2741 with fs=0x7098d0c8 into the scene target, and the per-draw readback
+    // shows it fills exactly 0..1920 by 0..1080 of that target. Dump its vertex buffers to see
+    // whether the geometry is written in the game's window pixels or already in clip space: that
+    // decides whether the layer needs a viewport ratio or a different extent.
+    if (const u64 edge_vs = vs_info.pgm_hash;
+        edge_vs == 0x1d6fa019ull || edge_vs == 0xd57a2741ull) {
+        const auto& edge_fetch = pipeline->GetFetchShader();
+        static std::unordered_set<u64> logged_edge_vb;
+        const u64 key = (u64(liverpool->regs.color_buffers[0].Address() >> 8) << 24) ^ edge_vs;
+        if (logged_edge_vb.insert(key).second && edge_fetch && !edge_fetch->attributes.empty()) {
+            u32 index = 0;
+            for (const auto& attrib : edge_fetch->attributes) {
+                const auto buffer = attrib.GetSharp(vs_info);
+                const VAddr base = buffer.base_address;
+                LOG_INFO(Render_Vulkan,
+                         "Edge vb: cb0={:#x}, vs={:#x}, attr={}, vb={:#x}, stride={}, size={}",
+                         liverpool->regs.color_buffers[0].Address(), edge_vs, index, base,
+                         buffer.GetStride(), u64(buffer.GetSize()));
+                if (base != 0 && memory->IsValidMapping(base, 512)) {
+                    u32 words[128]{};
+                    memory->CopySparseMemory(base, reinterpret_cast<u8*>(words), sizeof(words));
+                    for (u32 line = 0; line < 8; ++line) {
+                        std::string hex;
+                        for (u32 j = 0; j < 16; ++j) {
+                            hex += fmt::format("{:08x} ", words[line * 16 + j]);
+                        }
+                        LOG_INFO(Render_Vulkan,
+                                 "Edge vtx: cb0={:#x}, vs={:#x}, attr={}, dw[{}..{}]={}",
+                                 liverpool->regs.color_buffers[0].Address(), edge_vs, index,
+                                 line * 16, line * 16 + 15, hex);
+                    }
+                }
+                if (++index >= 2) {
+                    break;
+                }
+            }
+        }
+    }
+
     // TEMPORARY DIAGNOSTIC: the light target also receives a clip-disabled pass. It draws from
     // screen-space coordinates, so its extent comes from a constant the program reads rather than
     // from the viewport, and the viewport rule cannot reach it. Dump its programs, the constants
@@ -1234,7 +1274,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     if (const u64 layer_vs = vs_info.pgm_hash;
         layer_vs == 0x64cd676aull || layer_vs == 0xd8915e1ull || layer_vs == 0xb3b7b928ull ||
         layer_vs == 0xec3717aull || layer_vs == 0x788fc913ull || layer_vs == 0xb6a13818ull ||
-        layer_vs == 0x83b353faull) {
+        layer_vs == 0x83b353faull || layer_vs == 0x1d6fa019ull || layer_vs == 0xd57a2741ull) {
         static std::unordered_set<u64> logged_layer_ud;
         const u64 key = (u64(liverpool->regs.color_buffers[0].Address() >> 8) << 20) ^ layer_vs;
         if (logged_layer_ud.insert(key).second) {
@@ -1321,7 +1361,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
             if (const u64 fs_hash = fs_info.pgm_hash;
                 fs_hash == 0xe1c15b68ull || fs_hash == 0x64063713ull || fs_hash == 0x9c561cc1ull ||
                 fs_hash == 0x21ed1ef9ull || fs_hash == 0x1fcd0823ull || fs_hash == 0x3de5e98full ||
-                fs_hash == 0xee712d0ull || fs_hash == 0xeeca4b6bull) {
+                fs_hash == 0xee712d0ull || fs_hash == 0xeeca4b6bull || fs_hash == 0x7098d0c8ull) {
                 static std::unordered_set<u64> logged_fs_ud;
                 const u64 key =
                     (u64(liverpool->regs.color_buffers[0].Address() >> 8) << 20) ^ fs_hash;
@@ -2037,8 +2077,9 @@ void Rasterizer::DumpSceneTargets() {
     }
     // Read the scene targets once the frame is complete. Sampling them when they are bound as
     // textures runs before they are rendered, so it can only see nothing or the previous frame.
-    static constexpr std::array<u64, 6> kAddrs = {0x20f0c0000ull, 0x209340000ull, 0x207140000ull,
-                                                  0x208240000ull, 0x200040000ull, 0x202040000ull};
+    static constexpr std::array<u64, 7> kAddrs = {0x20f0c0000ull, 0x209340000ull, 0x207140000ull,
+                                                  0x208240000ull, 0x200040000ull, 0x202040000ull,
+                                                  0x20acc0000ull};
     for (u32 i = 0; i < kAddrs.size(); ++i) {
         const auto id = texture_cache.FindImageFromRange(kAddrs[i], 0x1000, false);
         if (!id) {
