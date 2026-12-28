@@ -73,12 +73,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-2022, ubuntu-24.04, macos-latest]
         include:
-          - os: windows-latest
+          - os: windows-2022
             compiler_cxx: clang-cl
             compiler_c: clang-cl
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             compiler_cxx: clang++
             compiler_c: clang
           - os: macos-latest
@@ -144,7 +144,11 @@ jobs:
         shell: bash
 
   windows-sdl:
-    runs-on: windows-2025-vs2026
+    # The VS 2026 image ships an MSVC 14.52 standard library that refuses to compile with any
+    # clang older than 22, and the clang-cl bundled with the runner is older than that, so every
+    # translation unit that includes a standard header fails before reaching our code. Keep the
+    # Windows build on the image whose toolchain still matches the compiler it is given.
+    runs-on: windows-2022
     needs: get-info
     steps:
     - uses: actions/checkout@v6
@@ -162,6 +166,18 @@ jobs:
           restore-keys: |
             ${{ env.cache-name }}-
 
+    - name: Install ccache
+      shell: pwsh
+      run: |
+        $version = '4.13'
+        $zip = "$env:RUNNER_TEMP\ccache-$version-windows-x86_64.zip"
+        $dir = "$env:RUNNER_TEMP\ccache-$version"
+        Invoke-WebRequest -Uri "https://github.com/ccache/ccache/releases/download/v$version/ccache-$version-windows-x86_64.zip" -OutFile $zip
+        Expand-Archive -Path $zip -DestinationPath $dir -Force
+        $ccache = Get-ChildItem -Path $dir -Recurse -Filter 'ccache.exe' | Select-Object -First 1
+        Add-Content -Path $env:GITHUB_PATH -Value $ccache.DirectoryName
+        & $ccache.FullName --version
+
     - name: Cache CMake Build
       uses: hendrikmuhs/ccache-action@v1.2.21
       env:
@@ -169,6 +185,7 @@ jobs:
       with:
         append-timestamp: false
         key: ${{ env.cache-name }}-${{ hashFiles('**/CMakeLists.txt', 'cmake/**') }}
+        install: no
 
     - name: Configure CMake
       run: cmake --fresh -G Ninja -B ${{github.workspace}}/build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} -DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DWITH_AVX512=OFF -DSDL_AVX512F=OFF

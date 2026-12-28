@@ -10,6 +10,10 @@
 
 #ifdef _WIN32
 #include <windows.h>
+// MSVC raises this for every C++ throw. It has to reach the C++ runtime, otherwise the first
+// exception thrown anywhere (a caught std::filesystem_error for instance) is mistaken for an
+// unhandled crash and shuts the emulator down.
+static constexpr DWORD MS_CPP_EXCEPTION = 0xE06D7363;
 #else
 #include <csignal>
 #include <pthread.h>
@@ -52,6 +56,9 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
     case DBG_PRINTEXCEPTION_WIDE_C:
         // Used by OutputDebugString functions.
         return EXCEPTION_CONTINUE_EXECUTION;
+    case MS_CPP_EXCEPTION:
+        // Belongs to the C++ runtime: let it run the matching catch handler.
+        return EXCEPTION_CONTINUE_SEARCH;
     case EXCEPTION_BREAKPOINT:
         // This is almost certainly coming from our asserts/unreachables, no need to log it again.
         Common::Log::Flush();
@@ -64,7 +71,23 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
 
-    LOG_CRITICAL(Debug, "Unhandled Exception code {:#x} at {}", code, address);
+    if (code == EXCEPTION_ACCESS_VIOLATION && pExp != nullptr) {
+        const auto* exception_info = pExp->ExceptionRecord->ExceptionInformation;
+        const char* access = exception_info[0] == 0   ? "read"
+                             : exception_info[0] == 1 ? "write"
+                                                      : "execute";
+        LOG_CRITICAL(Debug, "Unhandled Exception code {:#x} at {:#x}: {} of {:#x}", code,
+                     reinterpret_cast<u64>(address), access, static_cast<u64>(exception_info[1]));
+        // Dump a short stack backtrace: guest code runs at its own addresses, so these frames
+        // identify which module/function was executing when the fault happened.
+        void* frames[32]{};
+        const USHORT frame_count = RtlCaptureStackBackTrace(0, 32, frames, nullptr);
+        for (USHORT i = 0; i < frame_count; ++i) {
+            LOG_CRITICAL(Debug, "  #{:<2} {:#x}", i, reinterpret_cast<u64>(frames[i]));
+        }
+    } else {
+        LOG_CRITICAL(Debug, "Unhandled Exception code {:#x} at {}", code, address);
+    }
     Common::Log::Flush();
 
     return EXCEPTION_CONTINUE_SEARCH;

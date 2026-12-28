@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cmath>
+
 #include "common/debug.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
@@ -11,6 +13,7 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
+#include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 
@@ -116,12 +119,18 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
 
     const bool skip_cb_binding =
         regs.color_control.mode == AmdGpu::ColorControl::OperationMode::Disable;
+    cb_image_scaled.fill(0);
+    cb_image_width.fill(0);
+    cb_image_height.fill(0);
     for (s32 cb = 0; cb < std::bit_width(key.mrt_mask); ++cb) {
         auto& [image_id, desc] = cb_descs[cb];
         const auto& col_buf = regs.color_buffers[cb];
         const u32 target_mask = regs.color_target_mask.GetMask(cb);
         if (skip_cb_binding || !col_buf || !target_mask || (key.mrt_mask & (1 << cb)) == 0) {
             image_id = {};
+            cb_image_scaled[cb] = 0;
+            cb_image_width[cb] = 0;
+            cb_image_height[cb] = 0;
             continue;
         }
         const auto& hint = liverpool->last_cb_extent[cb];
@@ -129,6 +138,9 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
         image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
         auto& image = texture_cache.GetImage(image_id);
         image.binding.is_target = 1u;
+        cb_image_scaled[cb] = image.info.props.is_scaled;
+        cb_image_width[cb] = image.info.size.width;
+        cb_image_height[cb] = image.info.size.height;
     }
 
     if ((regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
@@ -141,8 +153,14 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
         image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
         auto& image = texture_cache.GetImage(image_id);
         image.binding.is_target = 1u;
+        db_image_scaled = image.info.props.is_scaled;
+        db_image_width = image.info.size.width;
+        db_image_height = image.info.size.height;
     } else {
         db_desc.first = {};
+        db_image_scaled = 0;
+        db_image_width = 0;
+        db_image_height = 0;
     }
 }
 
@@ -1104,24 +1122,74 @@ void Rasterizer::UpdateViewportScissorState() const {
             viewport.maxDepth = std::min(viewport.maxDepth, 1.f);
         }
 
+        const u32 resolution_scale = VideoCore::GetResolutionScale();
+        const f32 resolution_scale_f = static_cast<f32>(resolution_scale);
+
+        // A pass needs its viewport scaled when it renders into a surface whose host extent we
+        // enlarged, or when the guest allocated the target from the raised 4K screen size while
+        // still laying the pass out in its native 1920x1080 space. Surfaces that are already guest
+        // sized at 4K and also drawn with 4K viewports (for example the display buffer raised by
+        // the patch) are left alone, otherwise the content overflows the screen.
+        // Ask the image that is actually bound as the target whether it was enlarged. Describing
+        // the pass from its own descriptor is not enough: a pass may describe a strip of a full
+        // screen effect buffer, and that strip shares the enlarged image. Such a pass has to be
+        // laid out in the enlarged space as well, otherwise its content only covers a quarter of
+        // the region the composite samples and every moving bar or gauge is drawn at the wrong size
+        // and place.
+        // The pass is laid out in the native space unless its viewport already covers the host
+        // extent of its target. A pass that is already 4K laid out that renders into an enlarged
+        // image must not be scaled again, otherwise its content ends up twice as big as it should
+        // be. The bound has to follow the target instead of assuming a 1920x1080 window: the larger
+        // square plates are authored at their own size (1680x1680 for instance), so their viewport
+        // is taller than 1080 and a fixed window bound left them unscaled, drawing them into a
+        // quarter of their surface and leaving the rest black.
+        u32 native_width = 1920;
+        u32 native_height = 1080;
+        u32 target_width = 0;
+        bool target_scaled = false;
+        for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+            if (cb_image_scaled[cb] != 0) {
+                target_scaled = true;
+                native_width = std::max(native_width, cb_image_width[cb] / resolution_scale);
+                native_height = std::max(native_height, cb_image_height[cb] / resolution_scale);
+            }
+            target_width = std::max(target_width, cb_image_width[cb]);
+        }
+        if (db_image_scaled != 0) {
+            target_scaled = true;
+            native_width = std::max(native_width, db_image_width / resolution_scale);
+            native_height = std::max(native_height, db_image_height / resolution_scale);
+        }
+        target_width = std::max(target_width, db_image_width);
+        const bool native_space_layout = std::abs(vp.xscale) * 2.0f <= float(native_width) + 0.5f &&
+                                         std::abs(vp.yscale) * 2.0f <= float(native_height) + 0.5f;
+        bool guest_hd_space = target_scaled && native_space_layout;
+        if (!guest_hd_space && !regs.IsClipDisabled() && target_width >= 3840 &&
+            native_space_layout) {
+            guest_hd_space = true;
+        }
+        const f32 scale_f = guest_hd_space ? resolution_scale_f : 1.0f;
+        const u32 scale_u = guest_hd_space ? resolution_scale : 1u;
+
         if (regs.IsClipDisabled()) {
             // In case if clipping is disabled we patch the shader to convert vertex position
             // from screen space coordinates to NDC by defining a render space as full hardware
             // window range [0..16383, 0..16383] and setting the viewport to its size.
             viewport.x = 0.f;
             viewport.y = 0.f;
-            viewport.width = float(std::min<u32>(instance.GetMaxViewportWidth(), 16_KB));
-            viewport.height = float(std::min<u32>(instance.GetMaxViewportHeight(), 16_KB));
+            viewport.width = float(std::min<u32>(instance.GetMaxViewportWidth(), 16_KB * scale_u));
+            viewport.height =
+                float(std::min<u32>(instance.GetMaxViewportHeight(), 16_KB * scale_u));
         } else {
             const auto xoffset = vp_ctl.xoffset_enable ? vp.xoffset : 0.f;
             const auto xscale = vp_ctl.xscale_enable ? vp.xscale : 1.f;
             const auto yoffset = vp_ctl.yoffset_enable ? vp.yoffset : 0.f;
             const auto yscale = vp_ctl.yscale_enable ? vp.yscale : 1.f;
 
-            viewport.x = xoffset - xscale;
-            viewport.y = yoffset - yscale;
-            viewport.width = xscale * 2.0f;
-            viewport.height = yscale * 2.0f;
+            viewport.x = (xoffset - xscale) * scale_f;
+            viewport.y = (yoffset - yscale) * scale_f;
+            viewport.width = xscale * 2.0f * scale_f;
+            viewport.height = yscale * 2.0f * scale_f;
         }
 
         viewports.push_back(viewport);
@@ -1138,8 +1206,9 @@ void Rasterizer::UpdateViewportScissorState() const {
                                               regs.viewport_scissors[i].bottom_right_y);
         }
         scissors.push_back({
-            .offset = {vp_scsr.top_left_x, vp_scsr.top_left_y},
-            .extent = {vp_scsr.GetWidth(), vp_scsr.GetHeight()},
+            .offset = {vp_scsr.top_left_x * static_cast<s32>(scale_u),
+                       vp_scsr.top_left_y * static_cast<s32>(scale_u)},
+            .extent = {vp_scsr.GetWidth() * scale_u, vp_scsr.GetHeight() * scale_u},
         });
     }
 
