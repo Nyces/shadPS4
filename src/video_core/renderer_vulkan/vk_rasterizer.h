@@ -157,11 +157,6 @@ private:
     // independently.
     u32 pixel_watch_left{};
     std::unordered_map<u64, std::array<float, 12>> pixel_watch_prev;
-    // Draw indices used to tie the shadow-screen layer to the live stage light drawn just before
-    // it: the same shader also renders the character's shadow in the avatar room, and that one
-    // must keep the layout the game wrote.
-    u64 draw_counter{};
-    u64 stage_light_seq{};
     boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> image_infos;
     boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
     boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES> bound_images;

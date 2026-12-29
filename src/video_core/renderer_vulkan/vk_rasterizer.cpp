@@ -882,7 +882,8 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     // TEMPORARY DIAGNOSTIC: number the draws so the reports below can be ordered. The layer that
     // replaces its rectangle instead of blending over it has to be drawn after the light sticks,
     // and the only way to see that is the position of a pass in the frame's draw sequence.
-    const u64 this_draw = ++draw_counter;
+    static u64 draw_seq = 0;
+    const u64 this_draw = ++draw_seq;
 
     PrepareRenderState(pipeline);
     if (!BindResources(pipeline)) {
@@ -1423,7 +1424,6 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         const auto target_addr = regs.color_buffers[0].Address();
         if (target_addr == 0x20acc0000ull &&
             stage_hash(Shader::LogicalStage::Vertex) == 0x64cd676aull) {
-            stage_light_seq = this_draw;
             if (pixel_watch_left == 0) {
                 static bool armed_logged = false;
                 if (!armed_logged) {
@@ -3023,38 +3023,13 @@ void Rasterizer::UpdateViewportScissorState(const GraphicsPipeline* pipeline) co
                     viewport.y *= rt_fit_y;
                     viewport.height *= rt_fit_y;
                 }
-                // The layer that stays in the top-left quadrant is the shadow-screen effect,
-                // drawn by vs=0x1d6fa019 and vs=0xd57a2741 into the 4K scene target. The same
-                // shader also renders the character's shadow in the avatar room, so only the
-                // draws that follow the live stage light pass (vs=0x64cd676a, seen in the same
-                // window) get the extra ratio; the avatar room keeps the layout the game wrote.
-                if (pipeline && liverpool->regs.color_buffers[0].Address() == 0x20acc0000ull &&
-                    stage_light_seq != 0 && draw_counter - stage_light_seq <= 600) {
-                    const auto stages = pipeline->GetStages();
-                    const auto stage_hash = [&stages](Shader::LogicalStage s) -> u64 {
-                        const u32 index = u32(s);
-                        return index < stages.size() && stages[index] ? stages[index]->pgm_hash
-                                                                      : 0ull;
-                    };
-                    const u64 sh = stage_hash(Shader::LogicalStage::Vertex);
-                    if (sh == 0x1d6fa019ull || sh == 0xd57a2741ull) {
-                        viewport.x *= 2.0f;
-                        viewport.width *= 2.0f;
-                        viewport.y *= 2.0f;
-                        viewport.height *= 2.0f;
-                        static std::unordered_set<u64> logged_screen;
-                        const u64 k = (u64(std::bit_cast<u32>(vp.xscale)) << 32) ^
-                                      (u64(std::bit_cast<u32>(vp.yscale)) << 16) ^ sh;
-                        if (logged_screen.insert(k).second) {
-                            LOG_INFO(Render_Vulkan,
-                                     "Shadow screen stretch: cb0={:#x}, vs={:#x}, "
-                                     "rawVP=({},{},{},{}), finalVP=({},{} {}x{})",
-                                     liverpool->regs.color_buffers[0].Address(), sh, vp.xoffset,
-                                     vp.yoffset, vp.xscale, vp.yscale, viewport.x, viewport.y,
-                                     viewport.width, viewport.height);
-                        }
-                    }
-                }
+                // The stage backdrop layer builds its quad from the window size it reads back
+                // from a constant buffer, so the size the patch wrote there leaves the quad
+                // covering only the top-left quadrant of the enlarged target. Taking the ratio
+                // once more on both axes was tried and moved the character's shadow away from
+                // the model toward the bottom-right corner without enlarging the layer: the
+                // content is positioned through a projection, not from the window's pixels, so
+                // it must be left exactly as the game wrote it.
                 if ((half_x && converted_x) || (half_y && converted_y)) {
                     static std::unordered_set<u64> logged_half;
                     const auto stage_hash = [pipeline](Shader::LogicalStage s) -> u64 {
