@@ -3023,37 +3023,13 @@ void Rasterizer::UpdateViewportScissorState(const GraphicsPipeline* pipeline) co
                     viewport.y *= rt_fit_y;
                     viewport.height *= rt_fit_y;
                 }
-                // The stage backdrop layer is two meshes sharing the fragment program
-                // 0x7098d0c8 in the 4K scene target: vs=0x1d6fa019 is the character's shadow
-                // silhouette (stretching it moved the shadow in the avatar room, so it stays
-                // exactly as the game wrote it), and vs=0xd57a2741 is the light plane. Take the
-                // ratio once more on the light plane only so it reaches the enlarged target,
-                // while the silhouette keeps the layout the game wrote.
-                if (pipeline && liverpool->regs.color_buffers[0].Address() == 0x20acc0000ull) {
-                    const auto stages = pipeline->GetStages();
-                    const auto stage_hash = [&stages](Shader::LogicalStage s) -> u64 {
-                        const u32 index = u32(s);
-                        return index < stages.size() && stages[index] ? stages[index]->pgm_hash
-                                                                      : 0ull;
-                    };
-                    if (stage_hash(Shader::LogicalStage::Vertex) == 0xd57a2741ull) {
-                        viewport.x *= 2.0f;
-                        viewport.width *= 2.0f;
-                        viewport.y *= 2.0f;
-                        viewport.height *= 2.0f;
-                        static std::unordered_set<u64> logged_backdrop;
-                        const u64 k = (u64(std::bit_cast<u32>(vp.xscale)) << 16) ^
-                                      u64(std::bit_cast<u32>(vp.yscale));
-                        if (logged_backdrop.insert(k).second) {
-                            LOG_INFO(Render_Vulkan,
-                                     "Light plane stretch: cb0={:#x}, rawVP=({},{},{},{}), "
-                                     "finalVP=({},{} {}x{})",
-                                     liverpool->regs.color_buffers[0].Address(), vp.xoffset,
-                                     vp.yoffset, vp.xscale, vp.yscale, viewport.x, viewport.y,
-                                     viewport.width, viewport.height);
-                        }
-                    }
-                }
+                // The stage backdrop layer builds its quad from the window size it reads back
+                // from a constant buffer, so the size the patch wrote there leaves the quad
+                // covering only the top-left quadrant of the enlarged target. Taking the ratio
+                // once more on both axes was tried and moved the character's shadow away from
+                // the model toward the bottom-right corner without enlarging the layer: the
+                // content is positioned through a projection, not from the window's pixels, so
+                // it must be left exactly as the game wrote it.
                 if ((half_x && converted_x) || (half_y && converted_y)) {
                     static std::unordered_set<u64> logged_half;
                     const auto stage_hash = [pipeline](Shader::LogicalStage s) -> u64 {
