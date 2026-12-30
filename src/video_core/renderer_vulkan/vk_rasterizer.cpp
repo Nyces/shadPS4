@@ -1438,6 +1438,34 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
                              stage_hash(Shader::LogicalStage::Fragment));
             --pixel_watch_left;
         }
+        // TEMPORARY DIAGNOSTIC: read a row from the images the composition actually bound right
+        // after it is drawn, so the x where each input stops can be compared with the output.
+        if (target_addr == 0x207140000ull || target_addr == 0x208240000ull) {
+            if (stage_hash(Shader::LogicalStage::Vertex) == 0x83b353faull &&
+                stage_hash(Shader::LogicalStage::Fragment) == 0xe1c15b68ull) {
+                static u32 comp_dumps = 0;
+                if (++comp_dumps % 40 == 7) {
+                    for (const auto& image_binding : image_bindings) {
+                        const auto image_id = image_binding.first;
+                        if (!image_id) {
+                            continue;
+                        }
+                        auto& bound = texture_cache.GetImage(image_id);
+                        const u64 bound_addr = bound.info.guest_address;
+                        if (bound_addr == 0x209340000ull) {
+                            DumpSceneRow(bound, 28, comp_dumps);
+                        } else if (bound_addr == 0x20f0c0000ull) {
+                            DumpSceneRow(bound, 29, comp_dumps);
+                        } else if (bound_addr == 0x2146c0000ull) {
+                            DumpSceneRow(bound, 31, comp_dumps);
+                        }
+                    }
+                    if (cb_descs[0].first) {
+                        DumpSceneRow(texture_cache.GetImage(cb_descs[0].first), 30, comp_dumps);
+                    }
+                }
+            }
+        }
     }
 
     ResetBindings();
