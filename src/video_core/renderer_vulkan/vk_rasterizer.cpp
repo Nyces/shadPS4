@@ -2070,6 +2070,84 @@ void Rasterizer::LogTargetMap(VideoCore::Image& image, u32 which, u32 sample) {
     LOG_INFO(Render_Vulkan, "Layer art w{} s{}:{}", which, sample, art);
 }
 
+// TEMPORARY DIAGNOSTIC: sample one horizontal row across a target with fine spacing around the
+// 0.8 width mark (3072/3840), so the exact x where the composition stops can be compared between
+// the resolved scene, the light target and the composition target that reads them.
+void Rasterizer::DumpSceneRow(VideoCore::Image& image, u32 which, u32 sample) {
+    static constexpr std::array<float, 16> kFracs = {
+        0.05f, 0.10f, 0.15f, 0.20f, 0.30f, 0.40f, 0.50f, 0.60f,
+        0.65f, 0.70f, 0.75f, 0.78f, 0.80f, 0.82f, 0.85f, 0.95f};
+    const u32 w = image.info.size.width;
+    const u32 h = image.info.size.height;
+    const u32 bpp = image.info.num_bits / 8;
+    // y = 300 in 4K coordinates, scaled to whatever the target actually is.
+    const u32 py = std::min(h - 1, u32(300) * h / 2160);
+    auto& download = buffer_cache.GetUtilityBuffer(VideoCore::MemoryUsage::Download);
+    const auto [data, base_offset] = download.Map(u64(kFracs.size()) * 8);
+    download.Commit();
+    scheduler.EndRendering();
+    const auto cmdbuf = scheduler.CommandBuffer();
+    image.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {});
+    for (u32 i = 0; i < kFracs.size(); ++i) {
+        const u32 px = std::min(w - 1, u32(kFracs[i] * float(w)));
+        const vk::BufferImageCopy copy = {
+            .bufferOffset = base_offset + u64(i) * 8,
+            .bufferRowLength = 0,
+            .bufferImageHeight = 0,
+            .imageSubresource =
+                {
+                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .mipLevel = 0,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            .imageOffset = {s32(px), s32(py), 0},
+            .imageExtent = {1, 1, 1},
+        };
+        cmdbuf.copyImageToBuffer(image.GetImage(), vk::ImageLayout::eTransferSrcOptimal,
+                                 download.Handle(), copy);
+    }
+    scheduler.Finish();
+    const auto half = [](u16 h) -> float {
+        const u32 s = (u32(h >> 15) & 1u) << 31;
+        u32 e = u32(h >> 10) & 0x1Fu;
+        u32 m = u32(h) & 0x3FFu;
+        u32 bits = s;
+        if (e == 0) {
+            if (m != 0) {
+                e = 113;
+                while ((m & 0x400u) == 0) {
+                    m <<= 1;
+                    --e;
+                }
+                m &= 0x3FFu;
+                bits = s | (e << 23) | (m << 13);
+            }
+        } else if (e == 31) {
+            bits = s | 0x7F800000u | (m << 13);
+        } else {
+            bits = s | ((e + 112u) << 23) | (m << 13);
+        }
+        return std::bit_cast<float>(bits);
+    };
+    std::string vals;
+    for (u32 i = 0; i < kFracs.size(); ++i) {
+        const u8* src = data + u64(i) * 8;
+        float v = 0.0f;
+        if (bpp == 8) {
+            const u16 r = u16(src[0]) | (u16(src[1]) << 8);
+            const u16 g = u16(src[2]) | (u16(src[3]) << 8);
+            const u16 b = u16(src[4]) | (u16(src[5]) << 8);
+            v = (half(r) + half(g) + half(b)) / 3.0f;
+        } else if (bpp == 4) {
+            v = (float(src[0]) + float(src[1]) + float(src[2])) / 765.0f;
+        }
+        vals += fmt::format("{:.2f} ", v);
+    }
+    LOG_INFO(Render_Vulkan, "Layer row: addr={:#x} {}x{} w{} s{} y={} [{}]", image.info.guest_address,
+             w, h, which, sample, py, vals);
+}
+
 void Rasterizer::DumpSceneTargets() {
     static u32 frames = 0;
     if (++frames % 40 != 7) {
@@ -2090,6 +2168,16 @@ void Rasterizer::DumpSceneTargets() {
             continue;
         }
         LogTargetMap(image, i + 20, frames);
+        DumpSceneRow(image, i + 20, frames);
+    }
+    // The half-resolution post-process input the composition also samples, sampled on its own
+    // because the map above skips targets smaller than the game's window.
+    static constexpr u64 kRowAddr = 0x2146c0000ull;
+    if (const auto id = texture_cache.FindImageFromRange(kRowAddr, 0x1000, false)) {
+        auto& image = texture_cache.GetImage(id);
+        if (u64(image.info.guest_address) == kRowAddr) {
+            DumpSceneRow(image, 27, frames);
+        }
     }
 }
 

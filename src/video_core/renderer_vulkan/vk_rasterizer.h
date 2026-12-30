@@ -95,6 +95,7 @@ public:
 
 private:
     void LogTargetMap(VideoCore::Image& image, u32 which, u32 sample);
+    void DumpSceneRow(VideoCore::Image& image, u32 which, u32 sample);
     // Read a few points of the scene target back after a single draw and report the draw when any
     // of them changed. The layer that stops at the game's window is drawn late in the frame, and
     // every shader that could plausibly carry it has been ruled out by scaling it and looking, so
