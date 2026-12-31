@@ -27,8 +27,7 @@ struct ImageResource;
 namespace VideoCore {
 
 /// Internal resolution scale of the emulator. The guest is kept unaware, so surfaces are only grown
-/// on the host side while viewports are scaled to match. Returns 1 when scaling is not enabled for
-/// the running title.
+/// on the host side while viewports are scaled to match.
 [[nodiscard]] u32 GetResolutionScale();
 
 /// Drops the record of the surface that starts at the given address. Called when its host image is

@@ -3,15 +3,10 @@
 
 #include <algorithm>
 #include <mutex>
-#include <optional>
-#include <string_view>
-#include <utility>
 #include <vector>
 
 #include "common/assert.h"
 #include "common/logging/log.h"
-#include "common/singleton.h"
-#include "core/file_format/psf.h"
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/videoout/buffer.h"
 #include "shader_recompiler/resource.h"
@@ -30,30 +25,10 @@ using VideoOutFormat = Libraries::VideoOut::PixelFormat;
 
 namespace {
 
-// Internal resolution scaling for THE IDOLM@STER STELLA STAGE. The guest is kept at its native
-// 1920x1080 so every layer stays in one coordinate space, and only the host side of the screen
-// targets is enlarged; the rasterizer then scales the passes that draw into them.
+// Internal resolution scaling. The guest is kept at its native resolution so every layer stays in
+// one coordinate space, and only the host side of the screen targets is enlarged; the rasterizer
+// then scales the passes that draw into them.
 constexpr u32 kInternalResolutionScale = 2;
-constexpr std::string_view kScaledTitleId = "CUSA09153";
-
-bool TitleWantsInternalScale() {
-    static int state = -1; // -1 unknown, 0 no, 1 yes
-    if (state != -1) {
-        return state == 1;
-    }
-    const auto* psf = Common::Singleton<PSF>::Instance();
-    const auto title = psf != nullptr ? psf->GetString("TITLE_ID") : std::nullopt;
-    if (!title.has_value() || title->empty()) {
-        // The parameter file is not loaded yet; check again on the next call.
-        return false;
-    }
-    state = std::string_view{*title} == kScaledTitleId ? 1 : 0;
-    if (state == 1) {
-        LOG_INFO(Render_Vulkan, "Internal resolution scaling {}x for {}", kInternalResolutionScale,
-                 kScaledTitleId);
-    }
-    return state == 1;
-}
 
 struct ScaledSurface {
     VAddr base;
@@ -81,7 +56,7 @@ bool FindScaledSurface(VAddr base, ScaledSurface& out) {
 } // namespace
 
 u32 GetResolutionScale() {
-    return TitleWantsInternalScale() ? kInternalResolutionScale : 1;
+    return kInternalResolutionScale;
 }
 
 // The table mirrors the scaled images that are actually alive in the texture cache: an entry is
