@@ -9,6 +9,12 @@ include(FetchContent)
 )
 FetchContent_MakeAvailable(googletest)
 
+foreach(gtest_target gtest gtest_main gmock gmock_main)
+    if (TARGET ${gtest_target})
+        target_compile_options(${gtest_target} PRIVATE $<IF:$<BOOL:${MSVC}>,/WX-,-Wno-error>)
+    endif()
+endforeach()
+
 set(TEST_TARGETS
     shadps4_settings_test
     shadps4_ngs2_test

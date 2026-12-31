@@ -26,6 +26,20 @@ struct ImageResource;
 
 namespace VideoCore {
 
+/// Internal resolution scale of the emulator. The guest is kept unaware, so surfaces are only grown
+/// on the host side while viewports are scaled to match. Returns 1 when scaling is not enabled for
+/// the running title.
+[[nodiscard]] u32 GetResolutionScale();
+
+/// Drops the record of the surface that starts at the given address. Called when its host image is
+/// destroyed, so that an unrelated texture allocated at the same address later does not inherit the
+/// enlarged layout.
+void ForgetScaledRange(VAddr base);
+
+/// Records the enlarged host extent of a scaled surface that has just entered the texture cache.
+/// Texture descriptors for the same base address adopt this layout when they are built.
+void RecordScaledRange(VAddr base, u32 width, u32 height, u32 pitch);
+
 struct ImageProperties {
     u32 is_volume : 1;
     u32 is_tiled : 1;
@@ -33,6 +47,10 @@ struct ImageProperties {
     u32 is_block : 1;
     u32 is_depth : 1;
     u32 has_stencil : 1;
+    /// The host extent was enlarged by the internal resolution scaling. Such an image only exists
+    /// on the GPU: its guest store still holds the small layout, so it must never be uploaded from
+    /// or downloaded to guest memory.
+    u32 is_scaled : 1;
 };
 
 struct ImageInfo {

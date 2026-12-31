@@ -132,6 +132,15 @@ private:
     using RenderTargetInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
     std::array<RenderTargetInfo, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
     std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc> db_desc;
+    // Internal resolution scaling: whether the bound color/depth target is a surface whose host
+    // extent was enlarged, and the host extent itself, so the viewport, scissor and clip-disabled
+    // push data of the pass can be scaled to match.
+    std::array<u8, AmdGpu::NUM_COLOR_BUFFERS> cb_image_scaled{};
+    std::array<u32, AmdGpu::NUM_COLOR_BUFFERS> cb_image_width{};
+    std::array<u32, AmdGpu::NUM_COLOR_BUFFERS> cb_image_height{};
+    u8 db_image_scaled{};
+    u32 db_image_width{};
+    u32 db_image_height{};
     boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> image_infos;
     boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
     boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES> bound_images;

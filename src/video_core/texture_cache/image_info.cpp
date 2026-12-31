@@ -1,7 +1,17 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <mutex>
+#include <optional>
+#include <string_view>
+#include <utility>
+#include <vector>
+
 #include "common/assert.h"
+#include "common/logging/log.h"
+#include "common/singleton.h"
+#include "core/file_format/psf.h"
 #include "core/libraries/kernel/process.h"
 #include "core/libraries/videoout/buffer.h"
 #include "shader_recompiler/resource.h"
@@ -17,6 +27,119 @@ namespace VideoCore {
 using namespace Vulkan;
 using Libraries::VideoOut::TilingMode;
 using VideoOutFormat = Libraries::VideoOut::PixelFormat;
+
+namespace {
+
+// Internal resolution scaling for THE IDOLM@STER STELLA STAGE. The guest is kept at its native
+// 1920x1080 so every layer stays in one coordinate space, and only the host side of the screen
+// targets is enlarged; the rasterizer then scales the passes that draw into them.
+constexpr u32 kInternalResolutionScale = 2;
+constexpr std::string_view kScaledTitleId = "CUSA09153";
+
+bool TitleWantsInternalScale() {
+    static int state = -1; // -1 unknown, 0 no, 1 yes
+    if (state != -1) {
+        return state == 1;
+    }
+    const auto* psf = Common::Singleton<PSF>::Instance();
+    const auto title = psf != nullptr ? psf->GetString("TITLE_ID") : std::nullopt;
+    if (!title.has_value() || title->empty()) {
+        // The parameter file is not loaded yet; check again on the next call.
+        return false;
+    }
+    state = std::string_view{*title} == kScaledTitleId ? 1 : 0;
+    if (state == 1) {
+        LOG_INFO(Render_Vulkan, "Internal resolution scaling {}x for {}", kInternalResolutionScale,
+                 kScaledTitleId);
+    }
+    return state == 1;
+}
+
+struct ScaledSurface {
+    VAddr base;
+    u32 width;
+    u32 height;
+    u32 pitch;
+};
+
+std::mutex g_scaled_mutex;
+std::vector<ScaledSurface> g_scaled_ranges;
+
+constexpr size_t MaxScaledRanges = 16384;
+
+bool FindScaledSurface(VAddr base, ScaledSurface& out) {
+    std::scoped_lock lock{g_scaled_mutex};
+    for (const auto& entry : g_scaled_ranges) {
+        if (entry.base == base) {
+            out = entry;
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+u32 GetResolutionScale() {
+    return TitleWantsInternalScale() ? kInternalResolutionScale : 1;
+}
+
+// The table mirrors the scaled images that are actually alive in the texture cache: an entry is
+// added when such an image is registered and removed when it is destroyed. Recording a surface when
+// its descriptor was merely built left entries behind for targets that resolved to an ordinary
+// image, and a 1920x1080 texture later allocated at that address inherited the enlarged layout and
+// skipped its upload.
+void RecordScaledRange(VAddr base, u32 width, u32 height, u32 pitch) {
+    std::scoped_lock lock{g_scaled_mutex};
+    for (auto& entry : g_scaled_ranges) {
+        if (entry.base == base) {
+            entry = {base, width, height, pitch};
+            return;
+        }
+    }
+    if (g_scaled_ranges.size() < MaxScaledRanges) {
+        g_scaled_ranges.push_back({base, width, height, pitch});
+    } else {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            LOG_ERROR(Render_Vulkan, "Scaled surface table is full, {} entries", MaxScaledRanges);
+        }
+    }
+}
+
+void ForgetScaledRange(VAddr base) {
+    std::scoped_lock lock{g_scaled_mutex};
+    for (auto it = g_scaled_ranges.begin(); it != g_scaled_ranges.end(); ++it) {
+        if (it->base == base) {
+            g_scaled_ranges.erase(it);
+            return;
+        }
+    }
+}
+
+// Grow only the screen-sized surfaces the game authors at 1920x1080 (or the 1920x1152 it pads the
+// allocation to). Only the host extent grows; the guest side keeps describing the small layout so
+// memory tracking, uploads/downloads and buffer aliasing stay consistent with what the guest owns.
+static void ApplyResolutionScale(ImageInfo& info) {
+    const u32 scale = GetResolutionScale();
+    if (scale == 1) {
+        return;
+    }
+    const u32 width = info.size.width;
+    const u32 height = info.size.height;
+    const bool screen_sized = width == 1920 && height >= 1080 && height <= 1152;
+    if (!screen_sized) {
+        return;
+    }
+    const u32 guest_size = info.guest_size;
+    info.size.width *= scale;
+    info.size.height *= scale;
+    info.pitch *= scale;
+    info.UpdateSize();
+    info.guest_size = guest_size;
+    info.props.is_scaled = 1;
+}
 
 static vk::Format ConvertPixelFormat(const VideoOutFormat format) {
     switch (format) {
@@ -53,6 +176,7 @@ ImageInfo::ImageInfo(const Libraries::VideoOut::BufferAttributeGroup& group,
 
     guest_address = cpu_address;
     UpdateSize();
+    ApplyResolutionScale(*this);
 }
 
 ImageInfo::ImageInfo(const AmdGpu::ColorBuffer& buffer, AmdGpu::CbDbExtent hint) noexcept {
@@ -82,6 +206,7 @@ ImageInfo::ImageInfo(const AmdGpu::ColorBuffer& buffer, AmdGpu::CbDbExtent hint)
         mips_layout[0] = MipInfo(guest_size, pitch, size.height, 0);
     }
     alt_tile = Libraries::Kernel::sceKernelIsNeoMode() && buffer.info.alt_tile_mode;
+    ApplyResolutionScale(*this);
 }
 
 ImageInfo::ImageInfo(const AmdGpu::DepthBuffer& buffer, u32 num_slices, VAddr htile_address,
@@ -115,6 +240,7 @@ ImageInfo::ImageInfo(const AmdGpu::DepthBuffer& buffer, u32 num_slices, VAddr ht
         guest_size *= resources.layers;
         mips_layout[0] = MipInfo(guest_size, pitch, size.height, 0);
     }
+    ApplyResolutionScale(*this);
 }
 
 ImageInfo::ImageInfo(const AmdGpu::Image& image, const Shader::ImageResource& desc) noexcept {
@@ -144,6 +270,21 @@ ImageInfo::ImageInfo(const AmdGpu::Image& image, const Shader::ImageResource& de
 
     alt_tile = Libraries::Kernel::sceKernelIsNeoMode() && image.alt_tile_mode;
     UpdateSize();
+    // If this address already backs a scaled render target, adopt exactly the same extent, pitch
+    // and layout the render path recorded, so the sampling path reuses the enlarged host image
+    // instead of creating a second, never written image over the same memory.
+    ScaledSurface scaled{};
+    const u32 scale = GetResolutionScale();
+    if (FindScaledSurface(image.Address(), scaled) && scaled.width == size.width * scale &&
+        scaled.height == size.height * scale) {
+        const u32 guest_footprint = guest_size;
+        size.width = scaled.width;
+        size.height = scaled.height;
+        pitch = scaled.pitch;
+        UpdateSize();
+        guest_size = guest_footprint;
+        props.is_scaled = 1;
+    }
 }
 
 bool ImageInfo::IsCompatible(const ImageInfo& info) const {

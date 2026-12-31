@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cmath>
+
 #include "common/debug.h"
 #include "core/emulator_settings.h"
 #include "core/memory.h"
@@ -110,6 +112,12 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     // Prefetch render targets to handle overlaps with bound textures (e.g. mipgen)
     const auto& key = pipeline->GetGraphicsKey();
     const auto& regs = liverpool->regs;
+    cb_image_scaled.fill(0);
+    cb_image_width.fill(0);
+    cb_image_height.fill(0);
+    db_image_scaled = 0;
+    db_image_width = 0;
+    db_image_height = 0;
     if (regs.color_control.degamma_enable) {
         LOG_WARNING(Render_Vulkan, "Color buffers require gamma correction");
     }
@@ -129,6 +137,9 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
         image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
         auto& image = texture_cache.GetImage(image_id);
         image.binding.is_target = 1u;
+        cb_image_scaled[cb] = image.info.props.is_scaled;
+        cb_image_width[cb] = image.info.size.width;
+        cb_image_height[cb] = image.info.size.height;
     }
 
     if ((regs.depth_control.depth_enable && regs.depth_buffer.DepthValid()) ||
@@ -141,8 +152,14 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
         image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
         auto& image = texture_cache.GetImage(image_id);
         image.binding.is_target = 1u;
+        db_image_scaled = image.info.props.is_scaled;
+        db_image_width = image.info.size.width;
+        db_image_height = image.info.size.height;
     } else {
         db_desc.first = {};
+        db_image_scaled = 0;
+        db_image_width = 0;
+        db_image_height = 0;
     }
 }
 
@@ -412,6 +429,20 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     // Bind resource buffers and textures.
     Shader::Backend::Bindings binding{};
     push_data = MakeUserData(liverpool->regs);
+    if (!pipeline->IsCompute() && liverpool->regs.IsClipDisabled() &&
+        (cb_image_scaled[0] != 0 || db_image_scaled != 0)) {
+        // Internal resolution scaling: clip-disabled passes convert clip space to window
+        // coordinates in the shader through push data instead of the viewport, so the conversion
+        // has to carry the scale of the enlarged target itself. The depth target counts as well:
+        // a depth-only pass draws with the colour binding disabled and still covers the target.
+        if (const u32 resolution_scale = VideoCore::GetResolutionScale(); resolution_scale > 1) {
+            const float scale = float(resolution_scale);
+            push_data.xoffset *= scale;
+            push_data.xscale *= scale;
+            push_data.yoffset *= scale;
+            push_data.yscale *= scale;
+        }
+    }
     for (const auto* stage : pipeline->GetStages()) {
         if (!stage) {
             continue;
@@ -1112,6 +1143,27 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
 void Rasterizer::UpdateViewportScissorState() const {
     const auto& regs = liverpool->regs;
 
+    // Internal resolution scaling: a pass draws into an enlarged host surface when one of its
+    // bound targets was scaled. The viewport and scissor registers still describe the guest's
+    // native layout, so both have to be scaled to cover the enlarged host extent.
+    const u32 resolution_scale = VideoCore::GetResolutionScale();
+    bool target_scaled = false;
+    u32 native_scale_width = 1920;
+    u32 native_scale_height = 1080;
+    for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
+        if (cb_image_scaled[cb] != 0) {
+            target_scaled = true;
+            native_scale_width = std::max(native_scale_width, cb_image_width[cb] / resolution_scale);
+            native_scale_height =
+                std::max(native_scale_height, cb_image_height[cb] / resolution_scale);
+        }
+    }
+    if (db_image_scaled != 0) {
+        target_scaled = true;
+        native_scale_width = std::max(native_scale_width, db_image_width / resolution_scale);
+        native_scale_height = std::max(native_scale_height, db_image_height / resolution_scale);
+    }
+
     const auto combined_scissor_value_tl = [](s16 scr, s16 win, s16 gen, s16 win_offset) {
         return std::max({scr, s16(win + win_offset), s16(gen + win_offset)});
     };
@@ -1196,6 +1248,23 @@ void Rasterizer::UpdateViewportScissorState() const {
             viewport.y = yoffset - yscale;
             viewport.width = xscale * 2.0f;
             viewport.height = yscale * 2.0f;
+
+            // Internal resolution scaling: the bound host target is enlarged while the guest laid
+            // this pass out for its native screen. Scale the whole viewport about the origin so
+            // the geometry covers the same fraction of the enlarged target it covered of the
+            // native one.
+            if (target_scaled && resolution_scale > 1) {
+                const bool native_space_layout =
+                    std::abs(vp.xscale) * 2.0f <= float(native_scale_width) + 0.5f &&
+                    std::abs(vp.yscale) * 2.0f <= float(native_scale_height) + 0.5f;
+                if (native_space_layout) {
+                    const float scale = float(resolution_scale);
+                    viewport.x *= scale;
+                    viewport.y *= scale;
+                    viewport.width *= scale;
+                    viewport.height *= scale;
+                }
+            }
         }
 
         viewports.push_back(viewport);
@@ -1210,6 +1279,16 @@ void Rasterizer::UpdateViewportScissorState() const {
                                               regs.viewport_scissors[i].bottom_right_x);
             vp_scsr.bottom_right_y = std::min(AmdGpu::Scissor::Clamp(vp_scsr.bottom_right_y),
                                               regs.viewport_scissors[i].bottom_right_y);
+        }
+        if (target_scaled && resolution_scale > 1) {
+            // Grow the scissor with the enlarged host target so it does not clip the scaled
+            // viewport back to the guest's window area.
+            vp_scsr.top_left_x = s16(s32(vp_scsr.top_left_x) * s32(resolution_scale));
+            vp_scsr.top_left_y = s16(s32(vp_scsr.top_left_y) * s32(resolution_scale));
+            vp_scsr.bottom_right_x = s16(std::min<u32>(
+                u32(AmdGpu::Scissor::Clamp(vp_scsr.bottom_right_x)) * resolution_scale, 16384u));
+            vp_scsr.bottom_right_y = s16(std::min<u32>(
+                u32(AmdGpu::Scissor::Clamp(vp_scsr.bottom_right_y)) * resolution_scale, 16384u));
         }
         scissors.push_back({
             .offset = {vp_scsr.top_left_x, vp_scsr.top_left_y},
